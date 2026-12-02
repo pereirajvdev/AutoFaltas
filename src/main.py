@@ -2,10 +2,15 @@ import subprocess
 import pyautogui
 import argparse
 import ctypes
+import json
+import os
 import re
+import sys
 import time
+import unicodedata
 from contextlib import contextmanager
 from ctypes import wintypes
+from datetime import date, datetime
 from functools import wraps
 from pathlib import Path
 
@@ -64,6 +69,18 @@ PAUSA_APOS_SELECIONAR_FUNCIONARIO = 0.3  # igual ao original
 PAUSA_ENTRE_CAMPOS = 0.1               # ano -> lançamento -> botão OK
 PAUSA_ANTES_CLIQUE_PREVIEW = 0.3       # preview aberto -> clique por coordenada
 PAUSA_APOS_SELECIONAR_IMPRESSORA = 0.1  # igual ao original
+
+# Lançamentos processados para cada ano (inalterado).
+CODIGOS_LANCAMENTO = ["682", "619"]
+
+# Entrada de dados
+ANO_MINIMO = 1900
+ANO_MAXIMO = 2100
+LINHAS_BUSCA_CABECALHO = 20
+
+MODO_PLANILHA = "planilha"
+MODO_ANOS = "anos"
+MODO_JSON = "json"
 
 
 # ======================================================================
@@ -420,7 +437,701 @@ def encontrar_botao_ok(janela):
 
 
 # ======================================================================
-# ENTRADA DE DADOS
+# ENTRADA DE DADOS: PLANILHA / JSON / ANOS  (validação sem automação)
+# ======================================================================
+class ErroEntrada(Exception):
+    """Erro esperado de entrada (argumentos, planilha ou JSON inválidos)."""
+
+    def __init__(self, mensagens):
+        if isinstance(mensagens, str):
+            mensagens = [mensagens]
+
+        self.mensagens = list(mensagens)
+        super().__init__("\n".join(self.mensagens))
+
+
+class _ErroCampo(Exception):
+    """Falha de validação de um único valor."""
+
+    def __init__(self, motivo):
+        super().__init__(motivo)
+        self.motivo = motivo
+
+
+CAMPOS_VINCULO = ("matricula", "inicio", "fim")
+
+# Nomes exibidos nas mensagens de erro de cada origem.
+ROTULOS_PLANILHA = {
+    "matricula": "Matrícula",
+    "inicio": "Início",
+    "fim": "Fim",
+}
+ROTULOS_JSON = {campo: campo for campo in CAMPOS_VINCULO}
+
+# Variações aceitas (já normalizadas: sem acento, minúsculas, 1 espaço).
+# Só há correspondência EXATA com estas variações (nada de "contém").
+SINONIMOS_CABECALHO = {
+    "matricula": {
+        "matricula", "mat", "matricula funcional",
+    },
+    "inicio": {
+        "inicio", "inicio do vinculo", "inicio vinculo",
+        "data inicial", "data de inicio", "data inicio",
+    },
+    "fim": {
+        "fim", "final", "termino", "termino do vinculo",
+        "fim do vinculo", "fim vinculo",
+        "data final", "data de fim", "data fim", "data de termino",
+        "data termino",
+    },
+}
+
+_CAMPO_POR_CABECALHO = {
+    variacao: campo
+    for campo, variacoes in SINONIMOS_CABECALHO.items()
+    for variacao in variacoes
+}
+
+
+def normalizar_cabecalho(texto):
+    """Minúsculas, sem acentos, sem pontuação e sem espaços excedentes."""
+    if not isinstance(texto, str):
+        return ""
+
+    decomposto = unicodedata.normalize("NFKD", texto)
+    sem_acento = "".join(c for c in decomposto if not unicodedata.combining(c))
+    limpo = re.sub(r"[^a-z0-9]+", " ", sem_acento.casefold())
+
+    return limpo.strip()
+
+
+def _vazio(valor):
+    if valor is None:
+        return True
+
+    if isinstance(valor, str):
+        return not valor.strip()
+
+    # NaN / NaT (valor != valor); datas e inteiros nunca caem aqui.
+    try:
+        return bool(valor != valor)
+    except Exception:
+        return False
+
+
+def _mostrar_valor(valor):
+    if isinstance(valor, (datetime, date)):
+        return valor.strftime("%d/%m/%Y")
+
+    return repr(valor)
+
+
+def _checar_faixa_ano(ano):
+    if not ANO_MINIMO <= ano <= ANO_MAXIMO:
+        raise _ErroCampo(
+            f"ano {ano} fora do intervalo permitido "
+            f"({ANO_MINIMO} a {ANO_MAXIMO})"
+        )
+
+
+def interpretar_matricula(valor, aceitar_float_inteiro=False):
+    """
+    Valida uma matrícula e a devolve como texto (ex.: "22057").
+    Aceita int ou string só com dígitos; rejeita decimais, vazios,
+    negativos, zero e booleanos. (Do Excel, 22057.0 é aceito porque o
+    Excel guarda números como ponto flutuante.)
+    """
+    if isinstance(valor, bool):
+        raise _ErroCampo("tipo incompatível (booleano)")
+
+    if isinstance(valor, float):
+        if aceitar_float_inteiro and valor.is_integer():
+            valor = int(valor)
+        else:
+            raise _ErroCampo("a matrícula deve ser inteira (valor decimal)")
+
+    if isinstance(valor, str):
+        texto = valor.strip()
+
+        if not re.fullmatch(r"[0-9]+", texto):
+            raise _ErroCampo(
+                "a matrícula deve ser um inteiro maior que zero "
+                "(apenas dígitos)"
+            )
+
+        valor = int(texto)
+
+    elif not isinstance(valor, int):
+        raise _ErroCampo(
+            f"tipo incompatível ({type(valor).__name__}); "
+            "esperado inteiro ou texto numérico"
+        )
+
+    if valor <= 0:
+        raise _ErroCampo("a matrícula deve ser maior que zero")
+
+    return str(valor)
+
+
+def interpretar_data(valor):
+    """
+    Data da planilha. Aceita data do Excel, 'DD/MM/AAAA' e 'AAAA-MM-DD'.
+    Retorna (data, ano).
+    """
+    if isinstance(valor, datetime):
+        data = valor.date()
+
+    elif isinstance(valor, date):
+        data = valor
+
+    elif isinstance(valor, str):
+        texto = valor.strip()
+        data = None
+
+        for formato in ("%d/%m/%Y", "%Y-%m-%d"):
+            try:
+                data = datetime.strptime(texto, formato).date()
+                break
+            except ValueError:
+                continue
+
+        if data is None:
+            raise _ErroCampo(
+                "data inválida; use DD/MM/AAAA, AAAA-MM-DD "
+                "ou uma data do Excel"
+            )
+
+    else:
+        raise _ErroCampo(
+            f"tipo incompatível ({type(valor).__name__}); "
+            "esperada uma data"
+        )
+
+    _checar_faixa_ano(data.year)
+
+    return data, data.year
+
+
+def interpretar_ano_json(valor):
+    """Ano do JSON: inteiro (ou texto com 4 dígitos). Retorna (ano, ano)."""
+    if isinstance(valor, bool) or not isinstance(valor, (int, str)):
+        raise _ErroCampo(
+            f"tipo incompatível ({type(valor).__name__}); "
+            "esperado ano inteiro"
+        )
+
+    if isinstance(valor, str):
+        texto = valor.strip()
+
+        if not re.fullmatch(r"[0-9]{4}", texto):
+            raise _ErroCampo("ano inválido; esperado inteiro de 4 dígitos")
+
+        valor = int(texto)
+
+    _checar_faixa_ano(valor)
+
+    return valor, valor
+
+
+def validar_vinculo(bruto, interpretar_periodo, aceitar_float_inteiro=False):
+    """
+    Validação única, compartilhada por Excel e JSON.
+
+    bruto: dict com as chaves "matricula", "inicio", "fim" (podem faltar).
+    interpretar_periodo: valor -> (chave_comparavel, ano).
+
+    Retorna ((matricula, ano_inicio, ano_fim), []) se válido, ou
+    (None, [(campo, valor, motivo), ...]).
+    """
+    erros = []
+    resultado = {}
+
+    for campo in CAMPOS_VINCULO:
+        if campo not in bruto:
+            erros.append((campo, None, "campo obrigatório ausente"))
+            continue
+
+        valor = bruto[campo]
+
+        if _vazio(valor):
+            erros.append((campo, None, "valor vazio ou nulo"))
+            continue
+
+        try:
+            if campo == "matricula":
+                resultado[campo] = interpretar_matricula(
+                    valor, aceitar_float_inteiro
+                )
+            else:
+                resultado[campo] = interpretar_periodo(valor)
+        except _ErroCampo as erro:
+            erros.append((campo, valor, erro.motivo))
+
+    if erros:
+        return None, erros
+
+    chave_inicio, ano_inicio = resultado["inicio"]
+    chave_fim, ano_fim = resultado["fim"]
+
+    if chave_inicio > chave_fim:
+        return None, [(
+            "inicio",
+            bruto["inicio"],
+            "o início não pode ser posterior ao fim",
+        )]
+
+    return (resultado["matricula"], ano_inicio, ano_fim), []
+
+
+def _formatar_erro(local, rotulos, campo, valor, motivo):
+    texto = f"{local}, campo '{rotulos[campo]}': {motivo}"
+
+    if valor is not None:
+        texto += f" (valor encontrado: {_mostrar_valor(valor)})"
+
+    return texto
+
+
+# ---------------------------------------------------------------- Excel
+def localizar_colunas(linhas):
+    """
+    Procura o cabeçalho nas primeiras linhas.
+    linhas: [(numero_da_linha, valores), ...]
+    Retorna (numero_da_linha_do_cabecalho, {campo: indice_da_coluna}).
+    """
+    for numero, valores in linhas[:LINHAS_BUSCA_CABECALHO]:
+        candidatas = {campo: [] for campo in CAMPOS_VINCULO}
+
+        for indice, valor in enumerate(valores):
+            campo = _CAMPO_POR_CABECALHO.get(normalizar_cabecalho(valor))
+
+            if campo:
+                candidatas[campo].append(indice)
+
+        if not all(candidatas.values()):
+            continue
+
+        ambiguos = [c for c, cols in candidatas.items() if len(cols) > 1]
+
+        if ambiguos:
+            nomes = ", ".join(ROTULOS_PLANILHA[c] for c in ambiguos)
+            raise ErroEntrada(
+                f"Cabeçalho na linha {numero} com colunas duplicadas para: "
+                f"{nomes}. Mantenha apenas uma coluna para cada campo."
+            )
+
+        return numero, {c: cols[0] for c, cols in candidatas.items()}
+
+    raise ErroEntrada(
+        "Cabeçalho não encontrado nas primeiras "
+        f"{LINHAS_BUSCA_CABECALHO} linhas da primeira aba. "
+        "Colunas obrigatórias: Matrícula (ou Mat), "
+        "Início (ou Início do vínculo, Data Inicial) e "
+        "Fim (ou Final, Término, Data Final)."
+    )
+
+
+def ler_planilha(caminho):
+    """
+    Lê os vínculos da PRIMEIRA aba de um .xlsx.
+    Retorna [(matricula, ano_inicio, ano_fim), ...]. Todos os erros de
+    linha são reunidos e levantados juntos (ErroEntrada).
+    """
+    from openpyxl import load_workbook  # já exigido pelo pandas/.xlsx
+
+    try:
+        pasta_trabalho = load_workbook(caminho, data_only=True)
+    except Exception as erro:
+        raise ErroEntrada(
+            f"Não foi possível abrir a planilha '{caminho}': {erro}"
+        )
+
+    try:
+        aba = pasta_trabalho.worksheets[0]
+        linhas = [
+            (numero, valores)
+            for numero, valores in enumerate(
+                aba.iter_rows(min_row=1, values_only=True), start=1
+            )
+        ]
+    finally:
+        pasta_trabalho.close()
+
+    numero_cabecalho, colunas = localizar_colunas(linhas)
+
+    vinculos = []
+    mensagens = []
+
+    for numero, valores in linhas:
+        if numero <= numero_cabecalho:
+            continue
+
+        if all(_vazio(v) for v in valores):
+            continue
+
+        bruto = {
+            campo: (valores[indice] if indice < len(valores) else None)
+            for campo, indice in colunas.items()
+        }
+
+        vinculo, erros = validar_vinculo(
+            bruto, interpretar_data, aceitar_float_inteiro=True
+        )
+
+        if erros:
+            for campo, valor, motivo in erros:
+                mensagens.append(_formatar_erro(
+                    f"Linha {numero}", ROTULOS_PLANILHA, campo, valor, motivo
+                ))
+        else:
+            vinculos.append(vinculo)
+
+    if mensagens:
+        raise ErroEntrada(
+            [f"Planilha inválida ({len(mensagens)} problema(s)):"]
+            + [f"  - {m}" for m in mensagens]
+        )
+
+    if not vinculos:
+        raise ErroEntrada(
+            "Nenhum vínculo encontrado na primeira aba da planilha "
+            "(abaixo do cabeçalho)."
+        )
+
+    for matricula, inicio, fim in vinculos:
+        print(f"Vínculo lido: matrícula {matricula} ({inicio}-{fim})")
+
+    return vinculos
+
+
+# ----------------------------------------------------------------- JSON
+def ler_registros_json(texto):
+    """
+    Interpreta --registros: uma lista JSON de objetos com
+    matricula, inicio e fim. Retorna [(matricula, ano_inicio, ano_fim)].
+    """
+    try:
+        dados = json.loads(texto)
+    except json.JSONDecodeError as erro:
+        raise ErroEntrada(
+            f"JSON inválido em --registros: {erro.msg} "
+            f"(linha {erro.lineno}, coluna {erro.colno}). "
+            "No PowerShell, escape as aspas internas com crase (`\")."
+        )
+
+    if not isinstance(dados, list):
+        raise ErroEntrada(
+            "--registros deve ser uma LISTA JSON de objetos, "
+            f"mas foi recebido {type(dados).__name__}."
+        )
+
+    if not dados:
+        raise ErroEntrada("--registros está vazio: informe ao menos um vínculo.")
+
+    vinculos = []
+    mensagens = []
+
+    for indice, item in enumerate(dados):
+        local = f"registros[{indice}]"
+
+        if not isinstance(item, dict):
+            mensagens.append(
+                f"{local}: esperado um objeto JSON, "
+                f"recebido {type(item).__name__}."
+            )
+            continue
+
+        vinculo, erros = validar_vinculo(item, interpretar_ano_json)
+
+        if erros:
+            for campo, valor, motivo in erros:
+                mensagens.append(_formatar_erro(
+                    local, ROTULOS_JSON, campo, valor, motivo
+                ))
+        else:
+            vinculos.append(vinculo)
+
+    if mensagens:
+        raise ErroEntrada(
+            [f"--registros inválido ({len(mensagens)} problema(s)):"]
+            + [f"  - {m}" for m in mensagens]
+        )
+
+    return vinculos
+
+
+# ---------------------------------------------------- Anos (modo --mat)
+def interpretar_intervalo_anos(valor):
+    """Aceita 'YYYY-YYYY' ou um único ano 'YYYY'. Retorna (inicio, fim)."""
+    correspondencia = re.fullmatch(
+        r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", valor
+    )
+
+    if correspondencia is None:
+        raise ErroEntrada(
+            f"Entrada '{valor}' não reconhecida. Informe um arquivo .xlsx, "
+            "um ano (2019) ou um intervalo de anos (2017-2024)."
+        )
+
+    inicio = int(correspondencia.group(1))
+    fim = int(correspondencia.group(2)) if correspondencia.group(2) else inicio
+
+    for ano in (inicio, fim):
+        if not ANO_MINIMO <= ano <= ANO_MAXIMO:
+            raise ErroEntrada(
+                f"Ano {ano} fora do intervalo permitido "
+                f"({ANO_MINIMO} a {ANO_MAXIMO})."
+            )
+
+    if inicio > fim:
+        raise ErroEntrada(
+            "O primeiro ano deve ser menor ou igual ao segundo."
+        )
+
+    return inicio, fim
+
+
+# --------------------------------------------------------- Consolidação
+def consolidar_vinculos(vinculos):
+    """
+    {matricula: [anos ordenados sem repetição]}, preservando a ordem em
+    que cada matrícula apareceu. A associação matrícula -> anos nunca é
+    perdida: anos de uma matrícula não vazam para outra.
+    """
+    anos_por_matricula = {}
+
+    for matricula, inicio, fim in vinculos:
+        anos_por_matricula.setdefault(matricula, set()).update(
+            range(inicio, fim + 1)
+        )
+
+    return {
+        matricula: sorted(anos)
+        for matricula, anos in anos_por_matricula.items()
+    }
+
+
+def agrupar_por_matriculas(anos_por_matricula):
+    """
+    Agrupa os anos que exigem exatamente o mesmo conjunto de matrículas.
+    Retorna [([matriculas], [anos]), ...]. Cada par (matrícula, ano)
+    aparece em exatamente um grupo, portanto é processado uma única vez.
+    """
+    matriculas_por_ano = {}
+
+    for matricula, anos in anos_por_matricula.items():
+        for ano in anos:
+            matriculas_por_ano.setdefault(ano, []).append(matricula)
+
+    grupos = {}
+
+    for ano in sorted(matriculas_por_ano):
+        chave = tuple(matriculas_por_ano[ano])
+        grupos.setdefault(chave, []).append(ano)
+
+    return [(list(chave), anos) for chave, anos in grupos.items()]
+
+
+# ------------------------------------------------------ Linha de comando
+EPILOGO_AJUDA = r"""
+MODOS DE EXECUÇÃO (use exatamente UM por execução)
+
+  1) Planilha Excel (.xlsx) - primeira aba
+       python src/main.py vinculos.xlsx
+     A planilha precisa de um cabeçalho (nas 20 primeiras linhas) com:
+       Matrícula | Início | Fim
+     (colunas em qualquer ordem; colunas extras são ignoradas; variações
+     como Mat, Início do vínculo, Data Inicial, Final, Término e
+     Data Final são aceitas). Datas: data do Excel, DD/MM/AAAA ou
+     AAAA-MM-DD.
+
+  2) Intervalo (ou ano único) + uma matrícula
+       python src/main.py 2017-2024 --mat 22057
+       python src/main.py 2019 --mat 22057
+
+  3) Lista de vínculos em JSON
+       python src/main.py --registros "[{`"matricula`":`"1234`",`"inicio`":2017,`"fim`":2019}]"
+     (no PowerShell, as aspas internas são escapadas com crase `)
+     Cada objeto: {"matricula": 1234, "inicio": 2017, "fim": 2019}
+
+Anos aceitos: {min} a {max}. Anos repetidos/sobrepostos são processados
+uma única vez por matrícula.
+
+DESTINO DOS PDFs (prioridade)
+  1. --pasta, se informada;
+  2. lógica automática (pasta do servidor para uma única
+     matrícula; pasta da planilha no modo 1; pasta padrão dos servidores
+     nos demais casos).
+A pasta é criada automaticamente se não existir.
+""".replace("{min}", str(ANO_MINIMO)).replace("{max}", str(ANO_MAXIMO))
+
+
+def criar_parser():
+    parser = argparse.ArgumentParser(
+        description="Bot de automação do sistema de Recursos Humanos.",
+        usage=(
+            "main.py ARQUIVO.xlsx | ANOS --mat MATRICULA | "
+            "--registros JSON  [--pasta PASTA] [--retorno ARQUIVO] "
+            "[--perf] [--rapido] [--sem-cache]"
+        ),
+        epilog=EPILOGO_AJUDA,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+    parser.add_argument(
+        "entrada",
+        nargs="?",
+        help=(
+            "Modo 1: arquivo .xlsx com os vínculos. "
+            "Modo 2: ano (2019) ou intervalo (2017-2024), junto com --mat."
+        ),
+    )
+
+    parser.add_argument(
+        "--mat",
+        type=str,
+        help="Modo 2: matrícula associada a todos os anos informados.",
+    )
+
+    parser.add_argument(
+        "--registros",
+        type=str,
+        help=(
+            "Modo 3: lista JSON de vínculos, ex.: "
+            '[{"matricula": "1234", "inicio": 2017, "fim": 2019}]'
+        ),
+    )
+
+    parser.add_argument(
+        "--pasta",
+        type=Path,
+        help=(
+            "Pasta de destino dos PDFs (prioridade máxima). "
+            "Criada automaticamente se não existir."
+        ),
+    )
+
+    parser.add_argument(
+        "--retorno",
+        type=Path,
+        help="No modo --registros, grava neste JSON a pasta de salvamento utilizada.",
+    )
+
+    parser.add_argument(
+        "--perf",
+        action="store_true",
+        help="(Opcional) Exibe relatório detalhado de tempos ao final.",
+    )
+
+    parser.add_argument(
+        "--rapido",
+        action="store_true",
+        help=(
+            "(Opcional) Reduz as esperas internas do pywinauto "
+            "(Timings.fast()). Teste antes de usar no dia a dia."
+        ),
+    )
+
+    parser.add_argument(
+        "--sem-cache",
+        action="store_true",
+        help=(
+            "(Opcional) Desativa o cache de controles e busca tudo "
+            "de novo, como na versão original."
+        ),
+    )
+
+    return parser
+
+
+def resolver_entrada(parser, args):
+    """
+    Valida os argumentos e TODOS os dados antes de qualquer automação.
+    Retorna (modo, vinculos, caminho_planilha_ou_None).
+    """
+    tem_registros = args.registros is not None
+
+    if args.entrada is None and not tem_registros:
+        parser.error(
+            "informe exatamente um modo: ARQUIVO.xlsx, "
+            "ANOS --mat MATRICULA ou --registros JSON."
+        )
+
+    if args.entrada is not None and tem_registros:
+        parser.error(
+            "use exatamente um modo por execução: --registros não pode ser "
+            "combinado com arquivo .xlsx ou intervalo de anos."
+        )
+
+    if args.retorno is not None and not tem_registros:
+        parser.error("--retorno só pode ser usado junto com --registros.")
+
+    if tem_registros:
+        if args.mat is not None:
+            parser.error("--mat não pode ser usado com --registros.")
+
+        return MODO_JSON, ler_registros_json(args.registros), None
+
+    if args.entrada.lower().endswith(".xlsx"):
+        if args.mat is not None:
+            parser.error("--mat não pode ser usado com planilha .xlsx.")
+
+        caminho = Path(args.entrada)
+
+        if not caminho.exists():
+            raise ErroEntrada(f"Planilha não encontrada: {caminho}")
+
+        if not caminho.is_file():
+            raise ErroEntrada(
+                f"O caminho informado não é um arquivo: {caminho}"
+            )
+
+        return MODO_PLANILHA, ler_planilha(caminho), caminho
+
+    # Modo 2: ano ou intervalo + --mat
+    if args.mat is None:
+        parser.error("o modo de anos exige --mat MATRICULA.")
+
+    inicio, fim = interpretar_intervalo_anos(args.entrada)
+
+    try:
+        matricula = interpretar_matricula(args.mat)
+    except _ErroCampo as erro:
+        raise ErroEntrada(
+            f"--mat inválida: {erro.motivo} "
+            f"(valor encontrado: {args.mat!r})."
+        )
+
+    return MODO_ANOS, [(matricula, inicio, fim)], None
+
+
+def resolver_pasta_explicita(args, modo):
+    """
+    Retorna a pasta explicitamente indicada ou None para usar a lógica automática.
+    """
+    if args.pasta is not None:
+        origem, bruto = "--pasta", args.pasta
+
+    else:
+        return None
+
+    pasta = bruto.resolve()
+
+    if pasta.exists() and not pasta.is_dir():
+        raise ErroEntrada(f"{origem}: o caminho não é uma pasta: {pasta}")
+
+    try:
+        pasta.mkdir(parents=True, exist_ok=True)
+    except OSError as erro:
+        raise ErroEntrada(
+            f"{origem}: não foi possível criar a pasta {pasta}: {erro}"
+        )
+
+    return pasta
+
+
+# ======================================================================
+# ENTRADA DE DADOS (AUTOMAÇÃO)
 # ======================================================================
 @cronometrar()
 def colar_texto(controle, valor):
@@ -435,40 +1146,6 @@ def colar_texto(controle, valor):
 
     controle.type_keys("^a", set_foreground=False)
     controle.type_keys("^v", set_foreground=False)
-
-
-def ler_planilha(caminho):
-    import pandas as pd  # importação tardia: só custa tempo quando usado
-
-    df = pd.read_excel(caminho)
-
-    if len(df.columns) < 2:
-        raise ValueError(
-            "A planilha deve possuir duas colunas: matrícula e nome."
-        )
-
-    dados = []
-
-    for _, linha in df.iterrows():
-
-        matricula = str(linha.iloc[0]).strip()
-
-        if matricula == "nan":
-            continue
-
-        if matricula.endswith(".0"):
-            matricula = matricula[:-2]
-
-        nome = str(linha.iloc[1]).strip()
-
-        if not matricula:
-            continue
-
-        print(f"Matrícula lida: {matricula} - {nome}")
-
-        dados.append((matricula, nome))
-
-    return dados
 
 
 @cronometrar()
@@ -1111,27 +1788,9 @@ def ligar_janela_ficha():
 # ======================================================================
 # FLUXO PRINCIPAL
 # ======================================================================
-def interpretar_intervalo_anos(valor):
-    try:
-        inicio, fim = valor.split("-")
-        inicio = int(inicio)
-        fim = int(fim)
-    except ValueError:
-        raise ValueError(
-            "O intervalo de anos deve estar no formato YYYY-YYYY. "
-            "Exemplo: 2019-2026"
-        )
-
-    if inicio > fim:
-        raise ValueError(
-            "O primeiro ano deve ser menor ou igual ao segundo."
-        )
-
-    return inicio, fim
-
-
-def processar_anos(caminho_saida, inicio_ano, fim_ano, codigo_lancamento):
-    for ano in range(inicio_ano, fim_ano + 1):
+def processar_anos(caminho_saida, anos, codigo_lancamento, registro=None):
+    """Processa cada ano da lista (já consolidada e sem repetições)."""
+    for ano in anos:
 
         with medir(f"ano completo (lançamento {codigo_lancamento})"):
 
@@ -1177,11 +1836,21 @@ def processar_anos(caminho_saida, inicio_ano, fim_ano, codigo_lancamento):
                         f"Tamanho: "
                         f"{caminho_pdf.stat().st_size:,} bytes"
                     )
+                    if registro is not None:
+                        if not registro.registrar_pdf(caminho_pdf):
+                            registro.registrar_falha(
+                                "PDF inexistente ou vazio após o salvamento",
+                                ano, caminho_saida,
+                            )
                 else:
                     print()
                     print("[ERRO] O sistema informou que o PDF foi salvo,")
                     print("mas o arquivo NÃO foi encontrado:")
                     print(caminho_pdf)
+                    if registro is not None:
+                        registro.registrar_falha(
+                            "PDF não encontrado após salvar", ano, caminho_saida
+                        )
 
             else:
                 print()
@@ -1189,6 +1858,10 @@ def processar_anos(caminho_saida, inicio_ano, fim_ano, codigo_lancamento):
                     f"[ERRO] Falha ao gerar "
                     f"FALTAS {codigo_lancamento} {ano}.pdf"
                 )
+                if registro is not None:
+                    registro.registrar_falha(
+                        "Falha ao gerar PDF", ano, caminho_saida
+                    )
 
 
 def obter_nome_funcionario(janela):
@@ -1223,152 +1896,230 @@ def obter_pasta_servidor(nome_funcionario):
     return DIRETORIO_SERVIDORES / nome
 
 
+def _pasta_do_servidor_selecionado(matricula):
+    """Lógica original do modo --mat: pasta individual do servidor."""
+    janela = exigir_janela(TITULO_JANELA_PRINCIPAL)
+    janela.set_focus()
+    nome_funcionario = obter_nome_funcionario(janela)
+
+    if not nome_funcionario:
+        raise RuntimeError(
+            f"Não foi possível identificar o nome do servidor "
+            f"da matrícula {matricula}. "
+            "Nenhum relatório será gerado."
+        )
+
+    pasta_saida = obter_pasta_servidor(nome_funcionario)
+    pasta_saida.mkdir(parents=True, exist_ok=True)
+
+    print()
+    print("=" * 60)
+    print(f"Matrícula: {matricula}")
+    print(f"Servidor: {nome_funcionario}")
+    print(f"Pasta de saída: {pasta_saida}")
+    print("=" * 60)
+
+    return pasta_saida
+
+
+def definir_pasta_grupo(modo, matriculas, caminho_planilha,
+                        pasta_explicita, total_matriculas):
+    """
+    Prioridade: --pasta (já resolvida) > lógica automática
+    (planilha -> pasta da planilha; matrícula única -> pasta do servidor;
+    demais casos -> DIRETORIO_SERVIDORES).
+    """
+    if pasta_explicita is not None:
+        return pasta_explicita
+
+    if modo == MODO_PLANILHA:
+        return caminho_planilha.resolve().parent
+
+    if total_matriculas == 1:
+        return _pasta_do_servidor_selecionado(matriculas[0])
+
+    return DIRETORIO_SERVIDORES.resolve()
+
+
+class RegistroRetorno:
+    """Registra apenas PDFs existentes e não vazios para o retorno do painel."""
+
+    def __init__(self):
+        self.pdfs_por_pasta = {}
+        self.falhas = []
+
+    def registrar_pdf(self, caminho):
+        caminho = Path(caminho)
+        try:
+            valido = caminho.is_file() and caminho.stat().st_size > 0
+        except OSError:
+            valido = False
+        if valido:
+            pasta = caminho.parent.as_posix()
+            arquivos = self.pdfs_por_pasta.setdefault(pasta, [])
+            if caminho.as_posix() not in arquivos:
+                arquivos.append(caminho.as_posix())
+            return True
+        return False
+
+    def registrar_falha(self, motivo, ano=None, pasta=None):
+        self.falhas.append({
+            "pasta": Path(pasta).as_posix() if pasta is not None else None,
+            "ano": ano,
+            "motivo": str(motivo),
+        })
+
+    def para_dict(self, sucesso, erro=""):
+        pastas = []
+        total = 0
+        for pasta, arquivos in self.pdfs_por_pasta.items():
+            validos = []
+            for arquivo in arquivos:
+                try:
+                    alvo = Path(arquivo)
+                    if alvo.is_file() and alvo.stat().st_size > 0:
+                        validos.append(arquivo)
+                except OSError:
+                    continue
+            if validos:
+                pastas.append(pasta)
+                total += len(validos)
+        if sucesso and not erro and not self.falhas and total > 0:
+            status = "sucesso"
+        elif total > 0:
+            status = "parcial"
+        else:
+            status = "falha"
+            if not erro and not self.falhas:
+                erro = "Nenhum PDF foi gerado."
+        return {
+            "status": status,
+            "sucesso": status == "sucesso",
+            "pastas_processadas": pastas,
+            "total_pastas": len(pastas),
+            "total_fichas_salvas": total,
+            "falhas": self.falhas,
+            "erro": erro,
+        }
+
+
+def gravar_retorno(caminho, registro, sucesso, erro=""):
+    """Grava retorno no esquema do AutoFicha, de forma atômica."""
+    caminho = caminho.resolve()
+    try:
+        caminho.parent.mkdir(parents=True, exist_ok=True)
+        temporario = caminho.with_name(caminho.name + ".tmp")
+        temporario.write_text(
+            json.dumps(registro.para_dict(sucesso, erro), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(temporario, caminho)
+    except OSError as erro:
+        print(f"[ERRO] Não foi possível gravar o retorno em {caminho}: {erro}")
+
+
 def main():
     global PERF_ATIVO, CACHE_ATIVO
 
     inicio_execucao = time.perf_counter()
 
-    parser = argparse.ArgumentParser(
-        description="Bot de automação do sistema de Recursos Humanos."
-    )
-
-    parser.add_argument(
-        "anos",
-        help=(
-            "Intervalo de anos no formato YYYY-YYYY. "
-            "Exemplo: 2019-2026"
-        )
-    )
-
-    parser.add_argument(
-        "--mat",
-        type=str,
-        help="Matrícula do funcionário a ser selecionado."
-    )
-
-    parser.add_argument(
-        "--planilha",
-        type=Path,
-        help="Caminho da planilha Excel com matrícula e nome."
-    )
-
-    parser.add_argument(
-        "--out",
-        type=Path,
-        help="Pasta de saída dos PDFs gerados."
-    )
-
-    parser.add_argument(
-        "--perf",
-        action="store_true",
-        help="(Opcional) Exibe relatório detalhado de tempos ao final."
-    )
-
-    parser.add_argument(
-        "--rapido",
-        action="store_true",
-        help=(
-            "(Opcional) Reduz as esperas internas do pywinauto "
-            "(Timings.fast()). Teste antes de usar no dia a dia."
-        )
-    )
-
-    parser.add_argument(
-        "--sem-cache",
-        action="store_true",
-        help=(
-            "(Opcional) Desativa o cache de controles e busca tudo "
-            "de novo, como na versão original."
-        )
-    )
-
+    parser = criar_parser()
     args = parser.parse_args()
 
     PERF_ATIVO = args.perf
     CACHE_ATIVO = not args.sem_cache
+    registro_retorno = RegistroRetorno()
 
-    ligar_janela_ficha()
-
-    if args.rapido:
-        Timings.fast()
-
-    if args.out is not None:
-        pasta_saida = args.out
-
-    elif args.planilha is not None:
-        pasta_saida = args.planilha.resolve().parent
-
-    else:
-        pasta_saida = DIRETORIO_SERVIDORES
-
-    pasta_saida = pasta_saida.resolve()
-
+    # ------------------------------------------------------------------
+    # 1) VALIDAÇÃO COMPLETA (nenhuma janela/automação antes disto)
+    # ------------------------------------------------------------------
     try:
-        inicio_ano, fim_ano = interpretar_intervalo_anos(args.anos)
-    except ValueError as erro:
-        parser.error(str(erro))
-
-    print(f"Período: {inicio_ano} até {fim_ano}")
-
-    # Seleciona os funcionários conforme os argumentos recebidos.
-    if args.mat:
-        dados = [(args.mat, "Matrícula informada manualmente")]
-
-    elif args.planilha:
-        if not args.planilha.exists():
-            parser.error(f"Planilha não encontrada: {args.planilha}")
-
-        if not args.planilha.is_file():
-            parser.error(
-                f"O caminho informado não é um arquivo: {args.planilha}"
+        modo, vinculos, caminho_planilha = resolver_entrada(parser, args)
+        pasta_explicita = resolver_pasta_explicita(args, modo)
+    except ErroEntrada as erro:
+        for mensagem in erro.mensagens:
+            print(mensagem, file=sys.stderr)
+        if args.retorno is not None:
+            gravar_retorno(
+                args.retorno, registro_retorno, False,
+                "Entrada inválida: " + "\n".join(erro.mensagens),
             )
+        sys.exit(2)
 
-        dados = ler_planilha(args.planilha)
+    anos_por_matricula = consolidar_vinculos(vinculos)
+    grupos = agrupar_por_matriculas(anos_por_matricula)
+    total_matriculas = len(anos_por_matricula)
 
-    else:
-        parser.error("Informe --mat MATRICULA ou --planilha CAMINHO.")
+    print(f"Modo de entrada: {modo}")
 
-    # Seleciona todos os funcionários uma única vez.
-    selecionar_funcionarios(dados)
+    for matricula, anos in anos_por_matricula.items():
+        print(f"Matrícula {matricula}: anos {anos[0]}-{anos[-1]} ({len(anos)} ano(s))")
 
-    # No modo --mat, identifica o servidor selecionado
-    # e direciona os PDFs para a pasta individual dele.
-    if args.mat:
-        janela = exigir_janela(TITULO_JANELA_PRINCIPAL)
-        janela.set_focus()
-        nome_funcionario = obter_nome_funcionario(janela)
-
-        if not nome_funcionario:
-            raise RuntimeError(
-                f"Não foi possível identificar o nome do servidor "
-                f"da matrícula {args.mat}. "
-                "Nenhum relatório será gerado."
-            )
-
-        pasta_saida = obter_pasta_servidor(nome_funcionario)
-        pasta_saida.mkdir(parents=True, exist_ok=True)
-
-        print()
-        print("=" * 60)
-        print(f"Matrícula: {args.mat}")
-        print(f"Servidor: {nome_funcionario}")
-        print(f"Pasta de saída: {pasta_saida}")
-        print("=" * 60)
-
-    # O relatório contém todos os funcionários selecionados.
-    for codigo_lancamento in ["682", "619"]:
+    # ------------------------------------------------------------------
+    # 2) AUTOMAÇÃO (fluxo original, uma vez por grupo de matrículas)
+    # ------------------------------------------------------------------
+    if args.retorno is not None:
+        gravar_retorno(
+            args.retorno, registro_retorno, False,
+            "Execução ainda não concluída.",
+        )
+    for numero, (matriculas, anos) in enumerate(grupos, start=1):
         print()
         print("#" * 60)
-        print(f"INICIANDO LANÇAMENTO {codigo_lancamento}")
+        print(
+            f"GRUPO {numero}/{len(grupos)} - matrículas: "
+            f"{', '.join(matriculas)} - anos: {anos}"
+        )
         print("#" * 60)
 
-        with medir(f"TOTAL lançamento {codigo_lancamento}"):
-            processar_anos(
-                pasta_saida,
-                inicio_ano,
-                fim_ano,
-                codigo_lancamento,
-            )
+        # Cada grupo começa com um Gerador limpo (seleção vazia): o mesmo
+        # mecanismo de reset/abertura de sempre. Com uma única matrícula
+        # (modo 2) isso equivale à chamada única do fluxo original.
+        ligar_janela_ficha()
+
+        if args.rapido:
+            Timings.fast()
+
+        dados = [
+            (matricula, "Matrícula informada")
+            for matricula in matriculas
+        ]
+
+        # Seleciona todos os funcionários do grupo uma única vez.
+        selecionar_funcionarios(dados)
+
+        pasta_saida = definir_pasta_grupo(
+            modo, matriculas, caminho_planilha,
+            pasta_explicita, total_matriculas,
+        )
+        # O relatório contém todos os funcionários selecionados.
+        for codigo_lancamento in CODIGOS_LANCAMENTO:
+            print()
+            print("#" * 60)
+            print(f"INICIANDO LANÇAMENTO {codigo_lancamento}")
+            print("#" * 60)
+
+            with medir(f"TOTAL lançamento {codigo_lancamento}"):
+                processar_anos(
+                    pasta_saida, anos, codigo_lancamento,
+                    registro_retorno if args.retorno is not None else None,
+                )
+                if args.retorno is not None:
+                    gravar_retorno(
+                        args.retorno, registro_retorno, False,
+                        "Execução ainda não concluída.",
+                    )
+
+    if args.retorno is not None:
+        total_esperado = (
+            sum(len(anos) for anos in anos_por_matricula.values())
+            * len(CODIGOS_LANCAMENTO)
+        )
+        total_salvos = registro_retorno.para_dict(False)["total_fichas_salvas"]
+        gravar_retorno(
+            args.retorno, registro_retorno,
+            total_salvos == total_esperado and not registro_retorno.falhas,
+        )
 
     tempo_total = time.perf_counter() - inicio_execucao
 
