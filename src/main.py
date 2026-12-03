@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import unicodedata
 from contextlib import contextmanager
@@ -71,7 +72,7 @@ PAUSA_ANTES_CLIQUE_PREVIEW = 0.3       # preview aberto -> clique por coordenada
 PAUSA_APOS_SELECIONAR_IMPRESSORA = 0.1  # igual ao original
 
 # Lançamentos processados para cada ano (inalterado).
-CODIGOS_LANCAMENTO = ["682", "619"]
+CODIGOS_LANCAMENTO = ["619", "682"]
 
 # Entrada de dados
 ANO_MINIMO = 1900
@@ -81,6 +82,11 @@ LINHAS_BUSCA_CABECALHO = 20
 MODO_PLANILHA = "planilha"
 MODO_ANOS = "anos"
 MODO_JSON = "json"
+
+# Confere (via lista de funcionários do Gerador) que a seleção começa vazia.
+VERIFICAR_SELECAO_VAZIA = True
+# Tentativas de abrir/reiniciar o Gerador antes de desistir do lote.
+TENTATIVAS_FOLHA_INICIO = 3
 
 
 # ======================================================================
@@ -913,23 +919,45 @@ def consolidar_vinculos(vinculos):
 
 def agrupar_por_matriculas(anos_por_matricula):
     """
-    Agrupa os anos que exigem exatamente o mesmo conjunto de matrículas.
-    Retorna [([matriculas], [anos]), ...]. Cada par (matrícula, ano)
-    aparece em exatamente um grupo, portanto é processado uma única vez.
+    Agrupa as matrículas que precisam do MESMO conjunto completo de anos.
+    Retorna [([matriculas], [anos]), ...] na ordem em que o conjunto de
+    anos apareceu pela primeira vez. Compartilhar apenas alguns anos não
+    agrupa matrículas. Cada par (matrícula, ano) fica em um único grupo.
     """
-    matriculas_por_ano = {}
-
-    for matricula, anos in anos_por_matricula.items():
-        for ano in anos:
-            matriculas_por_ano.setdefault(ano, []).append(matricula)
-
     grupos = {}
 
-    for ano in sorted(matriculas_por_ano):
-        chave = tuple(matriculas_por_ano[ano])
-        grupos.setdefault(chave, []).append(ano)
+    for matricula, anos in anos_por_matricula.items():
+        grupos.setdefault(tuple(anos), []).append(matricula)
 
-    return [(list(chave), anos) for chave, anos in grupos.items()]
+    return [(matriculas, list(anos)) for anos, matriculas in grupos.items()]
+
+
+def anos_se_sobrepoem(grupos):
+    """True se algum ano aparece em mais de um grupo (PDFs colidiriam)."""
+    vistos = set()
+
+    for _matriculas, anos in grupos:
+        for ano in anos:
+            if ano in vistos:
+                return True
+            vistos.add(ano)
+
+    return False
+
+
+def formatar_anos(anos):
+    """[2017, 2018, 2019, 2022] -> '2017-2019, 2022'."""
+    faixas = []
+
+    for ano in anos:
+        if faixas and ano == faixas[-1][1] + 1:
+            faixas[-1][1] = ano
+        else:
+            faixas.append([ano, ano])
+
+    return ", ".join(
+        str(a) if a == b else f"{a}-{b}" for a, b in faixas
+    )
 
 
 # ------------------------------------------------------ Linha de comando
@@ -957,12 +985,34 @@ MODOS DE EXECUÇÃO (use exatamente UM por execução)
 Anos aceitos: {min} a {max}. Anos repetidos/sobrepostos são processados
 uma única vez por matrícula.
 
+PROCESSAMENTO EM LOTE (todos os modos)
+  Cada vínculo é expandido para todos os anos (início..fim, inclusive) e
+  consolidado por matrícula (duplicadas são unidas). O Gerador é aberto uma
+  vez e todas as matrículas são selecionadas juntas. Para cada lançamento,
+  todos os anos distintos da união são processados em ordem crescente. O
+  código é preenchido no primeiro ano de cada lançamento; nos anos seguintes,
+  somente o ano muda. A ordem dos lançamentos é 619 e depois 682.
+
 DESTINO DOS PDFs (prioridade)
-  1. --pasta, se informada;
-  2. lógica automática (pasta do servidor para uma única
-     matrícula; pasta da planilha no modo 1; pasta padrão dos servidores
-     nos demais casos).
-A pasta é criada automaticamente se não existir.
+  1. --pasta, se informada (qualquer modo). Criada se não existir.
+  2. --registros com MAIS DE UMA matrícula distinta: --pasta é OBRIGATÓRIA
+     (conta matrículas distintas após consolidar, não objetos JSON).
+  3. Automático, sem --pasta:
+       planilha (.xlsx)                -> mesma pasta da planilha;
+       --mat / --registros (1 matrícula) -> pasta do servidor, pelo nome lido
+                                          na janela, em DIRETORIO_SERVIDORES.
+     Se o nome não puder ser identificado, nada é gerado.
+
+RETORNO (--retorno ARQUIVO.json, somente com --registros)
+  JSON gravado de forma atômica, no formato do AutoFicha:
+    status (sucesso|parcial|falha), sucesso (bool), pastas_processadas,
+    total_pastas, total_fichas_salvas, falhas [{pasta, ano, motivo}], erro.
+  Só contam PDFs existentes, não vazios e gerados/atualizados nesta execução.
+
+EXEMPLOS
+  python src/main.py vinculos.xlsx
+  python src/main.py 2017-2024 --mat 22057
+  python src/main.py --registros "[...]" --pasta "D:\Fichas" --retorno ret.json
 """.replace("{min}", str(ANO_MINIMO)).replace("{max}", str(ANO_MAXIMO))
 
 
@@ -1000,6 +1050,12 @@ def criar_parser():
             "Modo 3: lista JSON de vínculos, ex.: "
             '[{"matricula": "1234", "inicio": 2017, "fim": 2019}]'
         ),
+    )
+
+    parser.add_argument(
+        "--registros-arquivo",
+        type=Path,
+        help="Modo 3: lê a lista JSON de vínculos diretamente de um arquivo.",
     )
 
     parser.add_argument(
@@ -1049,7 +1105,10 @@ def resolver_entrada(parser, args):
     Valida os argumentos e TODOS os dados antes de qualquer automação.
     Retorna (modo, vinculos, caminho_planilha_ou_None).
     """
-    tem_registros = args.registros is not None
+    tem_registros = args.registros is not None or args.registros_arquivo is not None
+
+    if args.registros is not None and args.registros_arquivo is not None:
+        parser.error("use --registros ou --registros-arquivo, não ambos.")
 
     if args.entrada is None and not tem_registros:
         parser.error(
@@ -1070,7 +1129,17 @@ def resolver_entrada(parser, args):
         if args.mat is not None:
             parser.error("--mat não pode ser usado com --registros.")
 
-        return MODO_JSON, ler_registros_json(args.registros), None
+        texto_registros = args.registros
+        if args.registros_arquivo is not None:
+            try:
+                texto_registros = args.registros_arquivo.read_text(encoding="utf-8-sig")
+            except OSError as erro:
+                raise ErroEntrada(
+                    f"Não foi possível ler o arquivo de --registros-arquivo "
+                    f"{args.registros_arquivo}: {erro}"
+                )
+
+        return MODO_JSON, ler_registros_json(texto_registros), None
 
     if args.entrada.lower().endswith(".xlsx"):
         if args.mat is not None:
@@ -1105,29 +1174,74 @@ def resolver_entrada(parser, args):
     return MODO_ANOS, [(matricula, inicio, fim)], None
 
 
-def resolver_pasta_explicita(args, modo):
-    """
-    Retorna a pasta explicitamente indicada ou None para usar a lógica automática.
-    """
-    if args.pasta is not None:
-        origem, bruto = "--pasta", args.pasta
-
-    else:
-        return None
-
-    pasta = bruto.resolve()
-
-    if pasta.exists() and not pasta.is_dir():
-        raise ErroEntrada(f"{origem}: o caminho não é uma pasta: {pasta}")
-
+def validar_pasta_gravavel(pasta, origem="destino"):
+    """Cria a pasta (se preciso) e confirma que é possível gravar nela."""
     try:
         pasta.mkdir(parents=True, exist_ok=True)
+
+        if not pasta.is_dir():
+            raise ErroEntrada(f"{origem}: o caminho não é uma pasta: {pasta}")
+
+        with tempfile.NamedTemporaryFile(
+            dir=pasta, prefix=".autofaltas_", suffix=".tmp"
+        ):
+            pass
+    except ErroEntrada:
+        raise
     except OSError as erro:
         raise ErroEntrada(
-            f"{origem}: não foi possível criar a pasta {pasta}: {erro}"
+            f"{origem}: não foi possível criar/gravar na pasta {pasta}: {erro}"
         )
 
     return pasta
+
+
+def resolver_pasta_explicita(args, modo):
+    """
+    Retorna a pasta indicada em --pasta (criada e validada) ou None para
+    usar a lógica automática.
+    """
+    if args.pasta is None:
+        return None
+
+    pasta = args.pasta.resolve()
+
+    if pasta.exists() and not pasta.is_dir():
+        raise ErroEntrada(f"--pasta: o caminho não é uma pasta: {pasta}")
+
+    return validar_pasta_gravavel(pasta, "--pasta")
+
+
+def validar_destinos(args, modo, anos_por_matricula, caminho_planilha):
+    """
+    Valida os destinos ANTES de qualquer automação. Retorna a pasta
+    explícita (ou None). A exigência de --pasta usa matrículas DISTINTAS
+    após a consolidação, não a quantidade de objetos JSON.
+    """
+    if (
+        modo == MODO_JSON
+        and args.pasta is None
+        and len(anos_por_matricula) > 1
+    ):
+        raise ErroEntrada(
+            "--registros com mais de uma matrícula distinta "
+            f"({len(anos_por_matricula)}) exige --pasta com o destino "
+            "dos PDFs."
+        )
+
+    pasta_explicita = resolver_pasta_explicita(args, modo)
+
+    if pasta_explicita is None:
+        if modo == MODO_PLANILHA:
+            validar_pasta_gravavel(
+                caminho_planilha.resolve().parent, "pasta da planilha"
+            )
+        else:
+            validar_pasta_gravavel(
+                DIRETORIO_SERVIDORES.resolve(), "pasta padrão dos servidores"
+            )
+
+    return pasta_explicita
 
 
 # ======================================================================
@@ -1180,7 +1294,12 @@ def selecionar_funcionarios(dados):
     for matricula, nome in dados:
         print(f"Selecionando: {matricula} - {nome}")
 
-        selecionar_funcionario(matricula)
+        try:
+            selecionar_funcionario(matricula)
+        except Exception as erro:
+            raise RuntimeError(
+                f"Falha ao selecionar a matrícula {matricula}: {erro}"
+            )
 
         time.sleep(PAUSA_APOS_SELECIONAR_FUNCIONARIO)
 
@@ -1672,8 +1791,8 @@ def deve_ser_resetado(*titulos):
         # Regra obrigatória: nenhum título encontrado -> False imediato.
         # Outras janelas independentes nunca são motivo para retornar True.
         if not encontrados:
-            print("\n[RESULTADO] False")
-            print("[MOTIVO] Nenhum dos títulos informados foi encontrado.")
+            print("\n[RESULTADO] True")
+            print("[MOTIVO] Nenhum dos títulos informados foi encontrado (iniciar do zero).")
             return True
 
         # A partir daqui pelo menos um título foi confirmado.
@@ -1731,14 +1850,16 @@ def deve_ser_resetado(*titulos):
 @cronometrar()
 def ligar_janela_ficha():
     """Abre o sistema (FolhaInicio) e chega ao Gerador pelos atalhos de menu."""
-    # verificação rápida se está ligada a outra janela
+    # verificação rápida se está ligada a outra janela (Gerador aberto de um
+    # grupo anterior conta como inesperado -> reinicia e limpa a seleção)
     if deve_ser_resetado(
         TITULO_INICIAL,
         TITULO_TESTE,
         TITULO_PRINCIPAL
     ):
-        folha_iniciada = False
-        while not folha_iniciada:
+        ultimo_erro = None
+
+        for tentativa in range(1, TENTATIVAS_FOLHA_INICIO + 1):
             try:
                 processo = folhaInicio()
 
@@ -1759,12 +1880,23 @@ def ligar_janela_ficha():
                     raise RuntimeError(
                         f"O FolhaInicio terminou com erro (código {codigo})."
                     )
-                folha_iniciada = True
-            except:
-                pass
 
-            print("FolhaInicio concluído.")
-    
+                print("FolhaInicio concluído.")
+                ultimo_erro = None
+                break
+            except Exception as erro:
+                ultimo_erro = erro
+                print(
+                    f"[ERRO] FolhaInicio, tentativa "
+                    f"{tentativa}/{TENTATIVAS_FOLHA_INICIO}: {erro}"
+                )
+
+        if ultimo_erro is not None:
+            raise RuntimeError(
+                f"Falha ao abrir/reiniciar o Gerador após "
+                f"{TENTATIVAS_FOLHA_INICIO} tentativa(s): {ultimo_erro}"
+            )
+
     janela = exigir_janela(TITULO_INICIAL)
     janela.set_focus()
 
@@ -1781,15 +1913,47 @@ def ligar_janela_ficha():
 
     # Confirmar com Enter
     pyautogui.press("enter")
-    
+
     return exigir_janela(TITULO_JANELA_PRINCIPAL)
 
 
 # ======================================================================
 # FLUXO PRINCIPAL
 # ======================================================================
-def processar_anos(caminho_saida, anos, codigo_lancamento, registro=None):
-    """Processa cada ano da lista (já consolidada e sem repetições)."""
+def _assinatura_arquivo(caminho):
+    """(mtime_ns, tamanho) do arquivo, ou None se não existir."""
+    try:
+        info = caminho.stat()
+        return (info.st_mtime_ns, info.st_size)
+    except OSError:
+        return None
+
+
+def _pdf_novo(caminho, assinatura_antes):
+    """True se o PDF existe, não é vazio e foi criado/regravado nesta execução."""
+    atual = _assinatura_arquivo(caminho)
+
+    if atual is None or atual[1] <= 0:
+        return False
+
+    return assinatura_antes is None or atual != assinatura_antes
+
+
+def processar_anos(caminho_saida, anos, codigo_lancamento,
+                   registro=None, contexto=""):
+    """
+    Processa cada ano da lista (já consolidada e sem repetições).
+    Retorna a lista de anos cujo PDF foi gerado e confirmado nesta execução.
+    Exceções (estado da tela incerto) sobem para o chamador, que interrompe
+    o lote.
+    """
+    concluidos = []
+    prefixo = f"{contexto}: " if contexto else ""
+
+    def falha(motivo, ano):
+        if registro is not None:
+            registro.registrar_falha(prefixo + motivo, ano, caminho_saida)
+
     for ano in anos:
 
         with medir(f"ano completo (lançamento {codigo_lancamento})"):
@@ -1808,14 +1972,25 @@ def processar_anos(caminho_saida, anos, codigo_lancamento, registro=None):
             preencher_ano(ano, janela)
             time.sleep(PAUSA_ENTRE_CAMPOS)
 
-            preencher_lancamento(codigo_lancamento, janela)
-            time.sleep(PAUSA_ENTRE_CAMPOS)
+            # O código permanece no campo entre os anos. Preenchemos no
+            # primeiro ano de cada ciclo (e novamente ao trocar o código).
+            if ano == anos[0]:
+                preencher_lancamento(codigo_lancamento, janela)
+                time.sleep(PAUSA_ENTRE_CAMPOS)
 
             # Clicar no botão OK do Gerador
             botao = obter_controle("botao_ok", janela, encontrar_botao_ok)
 
             if botao is None:
-                raise RuntimeError("Botão OK não encontrado.")
+                raise RuntimeError(
+                    f"Botão OK não encontrado (ano {ano}, "
+                    f"lançamento {codigo_lancamento})."
+                )
+
+            caminho_pdf = (
+                caminho_saida / f"FALTAS {codigo_lancamento} {ano}.pdf"
+            )
+            assinatura_antes = _assinatura_arquivo(caminho_pdf)
 
             print("Clicando em OK")
 
@@ -1823,34 +1998,26 @@ def processar_anos(caminho_saida, anos, codigo_lancamento, registro=None):
 
             salvo = processar_resultado(ano, codigo_lancamento, caminho_saida)
 
-            caminho_pdf = (
-                caminho_saida / f"FALTAS {codigo_lancamento} {ano}.pdf"
-            )
+            if salvo and _pdf_novo(caminho_pdf, assinatura_antes):
+                print()
+                print("[OK] PDF CONFIRMADO:")
+                print(caminho_pdf)
+                print(f"Tamanho: {caminho_pdf.stat().st_size:,} bytes")
 
-            if salvo:
-                if caminho_pdf.exists():
-                    print()
-                    print("[OK] PDF CONFIRMADO:")
-                    print(caminho_pdf)
-                    print(
-                        f"Tamanho: "
-                        f"{caminho_pdf.stat().st_size:,} bytes"
-                    )
-                    if registro is not None:
-                        if not registro.registrar_pdf(caminho_pdf):
-                            registro.registrar_falha(
-                                "PDF inexistente ou vazio após o salvamento",
-                                ano, caminho_saida,
-                            )
+                if registro is None or registro.registrar_pdf(caminho_pdf):
+                    concluidos.append(ano)
                 else:
-                    print()
-                    print("[ERRO] O sistema informou que o PDF foi salvo,")
-                    print("mas o arquivo NÃO foi encontrado:")
-                    print(caminho_pdf)
-                    if registro is not None:
-                        registro.registrar_falha(
-                            "PDF não encontrado após salvar", ano, caminho_saida
-                        )
+                    falha("PDF inexistente ou vazio após o salvamento", ano)
+
+            elif salvo:
+                print()
+                print("[ERRO] O PDF não foi gerado/atualizado nesta execução:")
+                print(caminho_pdf)
+                falha(
+                    f"PDF do lançamento {codigo_lancamento} não foi "
+                    "gerado ou atualizado nesta execução",
+                    ano,
+                )
 
             else:
                 print()
@@ -1858,10 +2025,164 @@ def processar_anos(caminho_saida, anos, codigo_lancamento, registro=None):
                     f"[ERRO] Falha ao gerar "
                     f"FALTAS {codigo_lancamento} {ano}.pdf"
                 )
-                if registro is not None:
-                    registro.registrar_falha(
-                        "Falha ao gerar PDF", ano, caminho_saida
-                    )
+                falha(
+                    f"Falha ao gerar PDF do lançamento {codigo_lancamento}",
+                    ano,
+                )
+
+    return concluidos
+
+
+def ler_codigos_selecionados(janela):
+    """Códigos (int) dos funcionários listados como selecionados no Gerador."""
+    codigos = set()
+
+    for listbox in janela.descendants(class_name="TListBox"):
+        try:
+            itens = listbox.texts()
+        except Exception:
+            continue
+
+        for item in itens:
+            item = item.strip()
+
+            if " - " not in item:
+                continue
+
+            codigo, nome = item.split(" - ", 1)
+            codigo = codigo.strip()
+
+            if codigo.isdigit() and nome.strip():
+                codigos.add(int(codigo))
+
+    return codigos
+
+
+def verificar_selecao_vazia(janela):
+    """Garante que a seleção inicial do Gerador está vazia."""
+    restantes = ler_codigos_selecionados(janela)
+
+    if restantes:
+        raise RuntimeError(
+            "A seleção inicial não está vazia; matrículas ainda "
+            f"selecionadas: {', '.join(map(str, sorted(restantes)))}."
+        )
+
+
+def confirmar_selecao(janela, matriculas):
+    """Confere se a seleção do Gerador é exatamente a do lote."""
+    esperados = {int(m) for m in matriculas}
+    selecionados = ler_codigos_selecionados(janela)
+
+    faltantes = sorted(esperados - selecionados)
+    extras = sorted(selecionados - esperados)
+
+    if faltantes:
+        raise RuntimeError(
+            "Matrícula(s) não localizada(s) ou não selecionada(s): "
+            f"{', '.join(map(str, faltantes))}."
+        )
+
+    if extras:
+        raise RuntimeError(
+            "A seleção contém matrícula(s) fora do lote: "
+            f"{', '.join(map(str, extras))}."
+        )
+
+    print(f"[OK] Seleção confirmada: {', '.join(map(str, sorted(esperados)))}")
+
+
+def executar_lote_no_gerador(matriculas, anos, anos_por_matricula, janela, modo,
+                             caminho_planilha, pasta_explicita, registro,
+                             retorno=None, rapido=False):
+    """
+    Executa o lote: seleciona todas as matrículas uma vez e processa a união
+    dos anos em cada lançamento.
+    Levanta exceção (sem gerar nada) se a seleção não for confirmada.
+    """
+    rotulo = f"Lote (matrículas {', '.join(matriculas)})"
+
+    if rapido:
+        Timings.fast()
+
+    if VERIFICAR_SELECAO_VAZIA:
+        verificar_selecao_vazia(janela)
+
+    print(f"Matriculas passadas: {matriculas}")
+
+    selecionar_funcionarios(
+        [(m, "Matrícula informada") for m in matriculas]
+    )
+    confirmar_selecao(janela, matriculas)
+
+    pasta_saida = definir_pasta_grupo(
+        modo, matriculas, caminho_planilha, pasta_explicita,
+        len(matriculas),
+    )
+
+    concluidos_por_ano = {}
+
+    for codigo_lancamento in CODIGOS_LANCAMENTO:
+        print()
+        print("#" * 60)
+        print(f"INICIANDO LANÇAMENTO {codigo_lancamento}")
+        print("#" * 60)
+
+        with medir(f"TOTAL lançamento {codigo_lancamento}"):
+            feitos = processar_anos(
+                pasta_saida, anos, codigo_lancamento, registro,
+                contexto=f"{rotulo}, lançamento {codigo_lancamento}",
+            )
+
+        for ano in feitos:
+            concluidos_por_ano.setdefault(ano, set()).add(codigo_lancamento)
+
+        gravar_parcial(retorno, registro)
+
+    anos_completos = [
+        ano for ano in anos
+        if concluidos_por_ano.get(ano, set()) >= set(CODIGOS_LANCAMENTO)
+    ]
+    for ano in anos_completos:
+        registro.combinacoes_concluidas += sum(
+            ano in anos_matricula
+            for anos_matricula in anos_por_matricula.values()
+        )
+    for matricula, anos_matricula in anos_por_matricula.items():
+        if all(ano in anos_completos for ano in anos_matricula):
+            registro.matriculas_processadas.add(matricula)
+
+
+def gravar_parcial(retorno, registro):
+    if retorno is not None:
+        gravar_retorno(
+            retorno, registro, False, "Execução ainda não concluída."
+        )
+
+
+def executar_lote(modo, caminho_planilha, pasta_explicita,
+                  anos_por_matricula, registro, retorno=None, rapido=False):
+    """
+    Abre o Gerador uma vez para todas as matrículas e para a união dos anos.
+    """
+    matriculas = list(anos_por_matricula)
+    anos = sorted({ano for lista in anos_por_matricula.values() for ano in lista})
+    rotulo = f"Lote (matrículas {', '.join(matriculas)})"
+    print("\n" + "#" * 60)
+    print(f"LOTE - todas as matrículas; anos: {formatar_anos(anos)}")
+    print("#" * 60)
+    try:
+        janela = ligar_janela_ficha()
+        executar_lote_no_gerador(
+            matriculas, anos, anos_por_matricula, janela, modo,
+            caminho_planilha, pasta_explicita, registro, retorno, rapido,
+        )
+        registro.lotes_processados += 1
+    except Exception as erro:
+        registro.lotes_com_falha += 1
+        registro.registrar_falha(f"{rotulo}: {erro}")
+        print(f"[ERRO] {rotulo}: {erro}")
+    gravar_parcial(retorno, registro)
 
 
 def obter_nome_funcionario(janela):
@@ -1923,22 +2244,31 @@ def _pasta_do_servidor_selecionado(matricula):
 
 
 def definir_pasta_grupo(modo, matriculas, caminho_planilha,
-                        pasta_explicita, total_matriculas):
+                        pasta_explicita, total_matriculas,
+                        numero_grupo=None, usar_subpastas=False):
     """
     Prioridade: --pasta (já resolvida) > lógica automática
-    (planilha -> pasta da planilha; matrícula única -> pasta do servidor;
-    demais casos -> DIRETORIO_SERVIDORES).
+    (planilha -> pasta da planilha; matrícula única -> pasta do servidor).
+    A pasta é criada e testada para gravação antes de gerar qualquer PDF.
     """
     if pasta_explicita is not None:
-        return pasta_explicita
+        base = pasta_explicita
 
-    if modo == MODO_PLANILHA:
-        return caminho_planilha.resolve().parent
+    elif modo == MODO_PLANILHA:
+        base = caminho_planilha.resolve().parent
 
-    if total_matriculas == 1:
-        return _pasta_do_servidor_selecionado(matriculas[0])
+    elif total_matriculas == 1:
+        base = _pasta_do_servidor_selecionado(matriculas[0])
 
-    return DIRETORIO_SERVIDORES.resolve()
+    else:
+        raise RuntimeError(
+            "Destino indefinido: informe --pasta para várias matrículas."
+        )
+
+    if usar_subpastas and numero_grupo is not None:
+        base = base / f"Grupo {numero_grupo}"
+
+    return validar_pasta_gravavel(base.resolve(), "destino dos PDFs")
 
 
 class RegistroRetorno:
@@ -1947,6 +2277,11 @@ class RegistroRetorno:
     def __init__(self):
         self.pdfs_por_pasta = {}
         self.falhas = []
+        # Contadores só do resumo (não vão para o JSON de retorno).
+        self.lotes_processados = 0
+        self.lotes_com_falha = 0
+        self.matriculas_processadas = set()
+        self.combinacoes_concluidas = 0
 
     def registrar_pdf(self, caminho):
         caminho = Path(caminho)
@@ -2018,6 +2353,37 @@ def gravar_retorno(caminho, registro, sucesso, erro=""):
         print(f"[ERRO] Não foi possível gravar o retorno em {caminho}: {erro}")
 
 
+def imprimir_resumo(registro, anos_por_matricula, tempo_total):
+    previstas = sum(len(anos) for anos in anos_por_matricula.values())
+    dados = registro.para_dict(False)
+
+    print("\n" + "=" * 60)
+    print(" RESUMO DA EXECUÇÃO")
+    print("=" * 60)
+    print(
+        f" Lotes processados: {registro.lotes_processados}/1"
+        f" (com falha: {registro.lotes_com_falha})"
+    )
+    print(
+        f" Matrículas processadas: {len(registro.matriculas_processadas)}"
+        f"/{len(anos_por_matricula)}"
+    )
+    print(
+        f" Combinações matrícula/ano: {registro.combinacoes_concluidas}"
+        f" concluídas de {previstas} previstas"
+    )
+    print(f" PDFs salvos: {dados['total_fichas_salvas']}")
+    print(f" Falhas: {len(registro.falhas)}")
+    for falha in registro.falhas:
+        ano = f" [ano {falha['ano']}]" if falha["ano"] is not None else ""
+        print(f"   - {falha['motivo']}{ano}")
+    print(f" Pastas utilizadas ({dados['total_pastas']}):")
+    for pasta in dados["pastas_processadas"]:
+        print(f"   - {pasta}")
+    print(f" Tempo total: {tempo_total:.2f} segundos")
+    print("=" * 60)
+
+
 def main():
     global PERF_ATIVO, CACHE_ATIVO
 
@@ -2031,11 +2397,15 @@ def main():
     registro_retorno = RegistroRetorno()
 
     # ------------------------------------------------------------------
-    # 1) VALIDAÇÃO COMPLETA (nenhuma janela/automação antes disto)
+    # 1) VALIDAÇÃO COMPLETA (nenhuma janela/automação antes disto):
+    #    argumentos, planilha/JSON, consolidação e destinos.
     # ------------------------------------------------------------------
     try:
         modo, vinculos, caminho_planilha = resolver_entrada(parser, args)
-        pasta_explicita = resolver_pasta_explicita(args, modo)
+        anos_por_matricula = consolidar_vinculos(vinculos)
+        pasta_explicita = validar_destinos(
+            args, modo, anos_por_matricula, caminho_planilha
+        )
     except ErroEntrada as erro:
         for mensagem in erro.mensagens:
             print(mensagem, file=sys.stderr)
@@ -2046,75 +2416,44 @@ def main():
             )
         sys.exit(2)
 
-    anos_por_matricula = consolidar_vinculos(vinculos)
-    grupos = agrupar_por_matriculas(anos_por_matricula)
     total_matriculas = len(anos_por_matricula)
 
     print(f"Modo de entrada: {modo}")
 
     for matricula, anos in anos_por_matricula.items():
-        print(f"Matrícula {matricula}: anos {anos[0]}-{anos[-1]} ({len(anos)} ano(s))")
-
-    # ------------------------------------------------------------------
-    # 2) AUTOMAÇÃO (fluxo original, uma vez por grupo de matrículas)
-    # ------------------------------------------------------------------
-    if args.retorno is not None:
-        gravar_retorno(
-            args.retorno, registro_retorno, False,
-            "Execução ainda não concluída.",
-        )
-    for numero, (matriculas, anos) in enumerate(grupos, start=1):
-        print()
-        print("#" * 60)
         print(
-            f"GRUPO {numero}/{len(grupos)} - matrículas: "
-            f"{', '.join(matriculas)} - anos: {anos}"
+            f"Matrícula {matricula}: anos {formatar_anos(anos)} "
+            f"({len(anos)} ano(s))"
         )
-        print("#" * 60)
 
-        # Cada grupo começa com um Gerador limpo (seleção vazia): o mesmo
-        # mecanismo de reset/abertura de sempre. Com uma única matrícula
-        # (modo 2) isso equivale à chamada única do fluxo original.
-        ligar_janela_ficha()
+    anos_lote = sorted({ano for anos in anos_por_matricula.values() for ano in anos})
+    print(
+        f"1 lote: {total_matriculas} matrícula(s), "
+        f"{len(anos_lote)} ano(s) distintos (uma abertura do Gerador)."
+    )
 
-        if args.rapido:
-            Timings.fast()
+    # ------------------------------------------------------------------
+    # 2) AUTOMAÇÃO: todas as matrículas em uma única seleção
+    # ------------------------------------------------------------------
+    gravar_parcial(args.retorno, registro_retorno)
 
-        dados = [
-            (matricula, "Matrícula informada")
-            for matricula in matriculas
-        ]
-
-        # Seleciona todos os funcionários do grupo uma única vez.
-        selecionar_funcionarios(dados)
-
-        pasta_saida = definir_pasta_grupo(
-            modo, matriculas, caminho_planilha,
-            pasta_explicita, total_matriculas,
+    try:
+        executar_lote(
+            modo, caminho_planilha, pasta_explicita,
+            anos_por_matricula, registro_retorno,
+            retorno=args.retorno, rapido=args.rapido,
         )
-        # O relatório contém todos os funcionários selecionados.
-        for codigo_lancamento in CODIGOS_LANCAMENTO:
-            print()
-            print("#" * 60)
-            print(f"INICIANDO LANÇAMENTO {codigo_lancamento}")
-            print("#" * 60)
-
-            with medir(f"TOTAL lançamento {codigo_lancamento}"):
-                processar_anos(
-                    pasta_saida, anos, codigo_lancamento,
-                    registro_retorno if args.retorno is not None else None,
-                )
-                if args.retorno is not None:
-                    gravar_retorno(
-                        args.retorno, registro_retorno, False,
-                        "Execução ainda não concluída.",
-                    )
+    except BaseException as erro:
+        if args.retorno is not None:
+            gravar_retorno(
+                args.retorno, registro_retorno, False,
+                f"Execução interrompida: {erro!r}",
+            )
+        raise
 
     if args.retorno is not None:
-        total_esperado = (
-            sum(len(anos) for anos in anos_por_matricula.values())
-            * len(CODIGOS_LANCAMENTO)
-        )
+        # Um PDF por ano distinto e por código de lançamento.
+        total_esperado = len(anos_lote) * len(CODIGOS_LANCAMENTO)
         total_salvos = registro_retorno.para_dict(False)["total_fichas_salvas"]
         gravar_retorno(
             args.retorno, registro_retorno,
@@ -2123,10 +2462,7 @@ def main():
 
     tempo_total = time.perf_counter() - inicio_execucao
 
-    print("\n" + "=" * 60)
-    print(f" TEMPO TOTAL DE EXECUÇÃO: {tempo_total:.2f} segundos")
-    print("=" * 60)
-
+    imprimir_resumo(registro_retorno, anos_por_matricula, tempo_total)
     imprimir_relatorio_tempos()
 
 

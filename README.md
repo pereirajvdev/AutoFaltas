@@ -1,69 +1,47 @@
 # AutoFaltas
 
-Automação do Gerador de Relatórios (Recursos Humanos e Folha de Pagamento) que gera os PDFs `FALTAS <lançamento> <ano>.pdf` (lançamentos 682 e 619).
+Automação do sistema de RH que gera as fichas de faltas (lançamentos **682** e **619**) em PDF.
 
-Use **exatamente um** modo de entrada por execução.
-
-## Modo 1 — Planilha Excel (`.xlsx`)
+## Modos de entrada (use exatamente um)
 
 ```powershell
-python src/main.py vinculos.xlsx
+python src/main.py vinculos.xlsx                      # 1) planilha (1ª aba): Matrícula | Início | Fim
+python src/main.py 2017-2024 --mat 22057              # 2) intervalo (ou ano único) + matrícula
+python src/main.py --registros "[{`"matricula`":`"1234`",`"inicio`":2017,`"fim`":2019}]" `
+       --pasta "D:\Fichas" --retorno ret.json         # 3) JSON
 ```
 
-Lê somente a **primeira aba**. O cabeçalho é procurado nas 20 primeiras linhas; colunas em qualquer ordem, colunas extras são ignoradas.
+Opções: `--pasta`, `--retorno`, `--perf`, `--rapido`, `--sem-cache`.
 
-| Campo | Variações aceitas (sem distinção de maiúsculas/acentos) |
-|---|---|
-| Matrícula | Matrícula, Mat, Matrícula Funcional |
-| Início | Início, Início do vínculo, Data Inicial |
-| Fim | Fim, Final, Término, Data Final |
+## Validação antes da automação
+Argumentos, planilha/JSON, matrículas, anos, associações, consolidação e destinos (criação e permissão de gravação) são validados **antes** de abrir o sistema. Qualquer erro encerra a execução (código 2) sem iniciar a automação.
 
-Datas: data do Excel, `DD/MM/AAAA` ou `AAAA-MM-DD`. Matrícula: inteiro maior que zero. Anos entre 1900 e 2100. Início não pode ser posterior ao fim. Linhas totalmente vazias são ignoradas; qualquer outra linha inválida interrompe a execução **antes** da automação, indicando linha, campo, valor e motivo.
+## Processamento em lote
+1. Cada vínculo é expandido (início..fim, inclusive) e consolidado por matrícula (sem anos repetidos, ordenado).
+2. O Gerador é aberto uma vez e todas as matrículas são selecionadas e confirmadas juntas.
+3. Para cada lançamento, o código é preenchido no primeiro ano. Nos anos seguintes, só o ano é alterado. A ordem é 619 e depois 682.
+4. Em cada lançamento, são processados em ordem crescente todos os anos distintos solicitados para as matrículas. Cada PDF contém os resultados disponíveis para as matrículas selecionadas (`FALTAS <lançamento> <ano>.pdf`).
 
-## Modo 2 — Intervalo (ou ano único) e uma matrícula
+Exemplo: `1234 → 2017–2020` e `5678 → 2018–2021` selecionam as duas matrículas uma vez; cada lançamento percorre a união dos anos, de 2017 a 2021.
 
-```powershell
-python src/main.py 2017-2024 --mat 22057
-python src/main.py 2019 --mat 22057
-```
+## Destino dos PDFs (prioridade)
+1. `--pasta` (qualquer modo; criada se não existir).
+2. `--registros` com mais de uma matrícula **distinta**: `--pasta` é obrigatória.
+3. Sem `--pasta`: planilha → pasta do `.xlsx`; `--mat`/`--registros` com 1 matrícula → pasta do servidor (nome lido na janela, normalizado) em `C:\Users\Joao Castro\Desktop\JOAO\Servidores`. Sem nome identificado, nada é gerado.
 
-## Modo 3 — Lista de vínculos em JSON
-
-```powershell
-python src/main.py --registros "[{`"matricula`":`"1234`",`"inicio`":2017,`"fim`":2019}]"
-# Também pode gravar o destino efetivo em um arquivo JSON:
-python src/main.py --registros "[{`"matricula`":`"1234`",`"inicio`":2017,`"fim`":2019}]" --retorno retorno.json
-```
-
-Lista de objetos com `matricula` (inteiro ou texto numérico), `inicio` e `fim` (anos). Erros apontam o índice (`registros[i]`) e o motivo.
-
-## Consolidação dos anos
-
-Cada vínculo expande para todos os anos de início a fim (inclusive). Os anos são consolidados **por matrícula**, sem repetições, e cada par (matrícula, ano) é processado uma única vez. Anos que exigem o mesmo conjunto de matrículas são processados juntos, num único Gerador.
-
-## Destino dos PDFs
-
-1. `--pasta "D:\Fichas"`, se informada (força o destino em qualquer modo);
-2. senão a lógica automática (pasta do servidor para matrícula única; pasta da planilha no modo 1; pasta padrão dos servidores nos demais casos).
-
-A pasta é criada se não existir.
-
-No modo `--registros`, `--retorno retorno.json` grava o retorno no mesmo formato usado pelo AutoFicha:
+## Retorno (`--retorno`, só com `--registros`)
+Gravado de forma atômica (arquivo `.tmp` + `os.replace`); reiniciado a cada execução como "não concluída".
 
 ```json
-{
-  "status": "sucesso",
-  "sucesso": true,
-  "pastas_processadas": ["C:/Servidores/NOME DO SERVIDOR"],
-  "total_pastas": 1,
-  "total_fichas_salvas": 2,
-  "falhas": [],
-  "erro": ""
-}
+{ "status": "sucesso|parcial|falha", "sucesso": true,
+  "pastas_processadas": [], "total_pastas": 0,
+  "total_fichas_salvas": 0, "falhas": [{"pasta": null, "ano": 2018, "motivo": "..."}],
+  "erro": "" }
 ```
+Só contam PDFs existentes, não vazios e gerados/atualizados nesta execução; só entram pastas com PDFs válidos. `sucesso` exige todos os PDFs previstos (anos distintos × lançamentos) e nenhuma falha. O `motivo` identifica matrículas, lançamento e ano.
 
-Só são contabilizados PDFs existentes e com conteúdo. `status` pode ser `sucesso`, `parcial` ou `falha`, conforme o resultado da geração.
+## Falhas
+Falhas preservam os PDFs já gerados. Ao final é impresso um resumo (lote, matrículas, combinações matrícula/ano, PDFs, falhas, pastas).
 
-## Outras opções
-
-`--perf`, `--rapido`, `--sem-cache` (inalteradas). `--help` mostra todos os modos e exemplos.
+## Testes
+`python tests/test_lote.py` (simula os módulos de GUI; roda em qualquer SO).
