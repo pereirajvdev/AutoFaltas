@@ -41,7 +41,7 @@ TITULO_SOBRESCREVER = "Confirmar Salvar como"
 TITULO_SAIDA_IMPRESSAO = "Salvar saída de impressão como"
 TITULO_TESTE = "Teste"
 TITULO_CADASTRO_FUNCIONARIOS = "Cadastro de Funcionários..."
-
+TITULO_PREPARANDO_RELATORIOS = "Preparando relatório - Lancamentos_Especificos__por_Ano"
 DIRETORIO_SERVIDORES = Path(
     r"C:\Users\Joao Castro\Desktop\JOAO\Servidores"
 )
@@ -1792,6 +1792,7 @@ def deve_ser_resetado(*titulos):
         if not encontrados:
             print("\n[RESULTADO] True")
             print("[MOTIVO] Nenhum dos títulos informados foi encontrado (iniciar do zero).")
+            
             return True
 
         # A partir daqui pelo menos um título foi confirmado.
@@ -1831,7 +1832,7 @@ def deve_ser_resetado(*titulos):
 
             print("\n[RESULTADO] True")
             print("[MOTIVO] Existem janelas fora dos títulos informados.")
-
+            
             return True
 
         print("\n[RESULTADO] False")
@@ -1855,7 +1856,8 @@ def ligar_janela_ficha():
         TITULO_INICIAL,
         TITULO_TESTE,
         TITULO_PRINCIPAL,
-        TITULO_CADASTRO_FUNCIONARIOS
+        TITULO_CADASTRO_FUNCIONARIOS,
+        TITULO_PREPARANDO_RELATORIOS
     ):
         ultimo_erro = None
 
