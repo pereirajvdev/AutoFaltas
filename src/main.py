@@ -40,6 +40,7 @@ TITULO_IMPRIMIR = "Imprimir"
 TITULO_SOBRESCREVER = "Confirmar Salvar como"
 TITULO_SAIDA_IMPRESSAO = "Salvar saída de impressão como"
 TITULO_TESTE = "Teste"
+TITULO_CADASTRO_FUNCIONARIOS = "Cadastro de Funcionários..."
 
 DIRETORIO_SERVIDORES = Path(
     r"C:\Users\Joao Castro\Desktop\JOAO\Servidores"
@@ -65,7 +66,7 @@ ATALHO_FICHA = ("{VK_MENU}", "e", "0")   # Alt (sozinho) -> E -> 0
 # funcionava como "pausa" entre as ações. Como agora é rápida, estas pausas
 # curtas garantem que o Delphi processou a ação anterior.
 # Se a automação estiver estável, você pode reduzi-las UMA POR VEZ.
-PAUSA_APOS_COLAR_MATRICULA = 0.15      # entre colar a matrícula e dar ENTER
+PAUSA_APOS_COLAR_MATRICULA = 0.05      # entre colar a matrícula e dar ENTER
 PAUSA_APOS_SELECIONAR_FUNCIONARIO = 0.3  # igual ao original
 PAUSA_ENTRE_CAMPOS = 0.1               # ano -> lançamento -> botão OK
 PAUSA_ANTES_CLIQUE_PREVIEW = 0.3       # preview aberto -> clique por coordenada
@@ -1279,9 +1280,7 @@ def selecionar_funcionario(matricula):
     )
 
     colar_texto(controle, matricula)
-
-    time.sleep(PAUSA_APOS_COLAR_MATRICULA)
-
+    
     # Mesmo comportamento do original: foca o campo antes do ENTER.
     controle.set_focus()
     controle.type_keys("{ENTER}", set_foreground=False)
@@ -1855,7 +1854,8 @@ def ligar_janela_ficha():
     if deve_ser_resetado(
         TITULO_INICIAL,
         TITULO_TESTE,
-        TITULO_PRINCIPAL
+        TITULO_PRINCIPAL,
+        TITULO_CADASTRO_FUNCIONARIOS
     ):
         ultimo_erro = None
 
